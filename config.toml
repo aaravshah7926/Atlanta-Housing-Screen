@@ -1,0 +1,100 @@
+# All paths are relative to the project folder. Every threshold the pipeline uses lives here.
+
+[paths]
+parcels_shp   = "data/raw/Tax_Parcels_2025.shp"      # City of Atlanta tax parcels (with .dbf/.shx/.prj beside it)
+siteline_grid = "data/raw/explore.json"               # SiteLine 0.05-mile score grid
+zoning        = "data/raw/layers/atlanta_zoning.geojson"
+parks         = "data/raw/layers/parks.geojson"       # OSM parks (downloaded) and/or City parks merged by download.py
+buildings     = "data/raw/layers/buildings.geojson"   # OSM building footprints (downloaded)
+tracts_shp    = "data/raw/layers/tracts.shp"          # Census TIGER tracts (downloaded)
+acs_csv       = "data/raw/layers/acs_tract_need.csv"  # ACS renter cost-burden by tract (downloaded)
+redfin_dir    = "data/raw/redfin"                     # Redfin CSV exports and/or scraped CSVs go here
+dekalb_dir    = "data/raw/dekalb"                     # DeKalb delinquent-tax / tax-sale PDFs go here
+fulton_dir    = "data/raw/fulton"                     # Fulton County Sheriff tax-sale list PDFs go here
+interim       = "data/interim"
+state         = "data/state"                          # remembers which county lists were already processed
+outputs       = "outputs"
+owners        = "owners.csv"
+
+[download]
+siteline_grid_url  = "https://kmcalist682336.github.io/sitelineLIHTC/data/explore.json"
+acs_year           = 2023
+state_fips         = "13"
+county_fips        = ["121", "089"]                  # Fulton, DeKalb
+tiger_year         = 2024
+overpass_url       = "https://overpass-api.de/api/interpreter"
+bbox               = [33.647, -84.552, 33.888, -84.289]   # south, west, north, east
+tiles              = 6                                # Overpass requests are split into tiles x tiles (finished tiles are saved)
+overpass_mirrors   = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter", "https://overpass.private.coffee/api/interpreter"]
+parcels_zip_url    = ""   # optional: zipped Tax_Parcels shapefile link (for GitHub Actions)
+zoning_geojson_url = "https://opendata.arcgis.com/datasets/0bdb0b5f13774c03abf8dc2f1aa01693_0.geojson"   # City of Atlanta "Current Zoning Base Districts" (data.gov)
+parks_geojson_url  = ""   # optional: City of Atlanta parks GeoJSON link (merged with OSM parks)
+dekalb_pdf_url     = "https://dekalbtaxga.gov/wp-content/uploads/delinquent-property-tax-list.pdf"
+census_api_key     = ""   # optional; the Census API works without a key at low volume
+user_agent         = "Emory AI.Data LIHTC student project (contact: your-email@emory.edu)"
+
+[screen]
+min_acres          = 0.25
+min_compactness    = 0.25
+narrow_compactness = 0.35
+very_large_acres   = 8
+excluded_owner_types = ["MARTA", "Schools (APS)", "Parks/Recreation authority", "Atlanta BeltLine", "State of Georgia"]
+address_keywords = ["PARK", "TRAIL", "GREENWAY", "CREEK", "RIVER", "LAKE", "POND", "CEMETERY", "RAILROAD", "RAIL",
+                    "EASEMENT", "RESERVOIR", "QUARRY", "DAM", "BRIDGE", "RAMP", "INTERCHANGE", "ROW", "R/W"]
+stable_score_range = 3        # 3x3 grid cells within this many points -> "Stable"
+
+[tiers]
+min_width_ft        = 40      # narrower -> Drop (sliver / right-of-way)
+narrow_width_ft     = 60      # 40-60 ft -> soft concern
+park_cluster_acres  = 15      # City/County parcel inside this much contiguous public land -> park-like
+soft_cluster_acres  = 8
+min_homes_400ft     = 3
+max_building_cover  = 0.10    # mapped building footprints covering >= 10% -> Drop
+soft_building_cover = 0.03    # 3-10% -> soft concern
+development_owners  = ["Land Bank", "Atlanta Housing Authority", "Development authority / Invest Atlanta"]
+government_owners   = ["City of Atlanta", "Fulton County", "DeKalb County"]
+
+[delinquent]
+min_acres       = 0.15   # delinquent lots are often small; adjacent lots can be assembled
+min_compactness = 0.25
+
+[preservation]
+large_building_ft2 = 5000   # mapped footprint this large suggests apartments or commercial, not a house
+
+[zoning]
+# Field holding the district code in the zoning layer, and prefix lists used to classify it.
+# These lists are starting assumptions: check them against the Atlanta zoning ordinance.
+field = "ZONECLASS"
+residential_prefixes = ["R-", "RG", "MR", "MRC", "RLC", "NC", "PD-H", "PD-MU", "SPI", "C-", "LW", "MU"]
+industrial_prefixes  = ["I-1", "I-2"]
+
+[rank]
+top_n = 25
+draws = 300                   # random weight draws for the sensitivity test
+seed  = 7
+[rank.weights]
+conservative_score = 0.45     # lowest nearby SiteLine cell / 46
+acreage            = 0.15
+need               = 0.20     # tract renter cost-burden percentile (skipped if not available)
+vacancy_evidence   = 0.10     # no mapped buildings = 1, unknown = 0.5, partly covered = 0
+confidence         = 0.10     # stable score = 1, boundary-sensitive = 0.5
+
+[validation]
+sample_size = 60
+seed = 11
+
+[redfin_scrape]
+# Paste Redfin search URLs here (copy them from your browser's address bar after setting filters).
+search_urls = [
+  "https://www.redfin.com/city/30756/GA/Atlanta/filter/property-type=land",
+]
+max_pages     = 15     # per search
+delay_seconds = 5      # wait between page requests (a random 0.5-2 s is added)
+headless      = false  # false = you can see the browser and complete any verification check
+
+[site]
+title = "Where can Atlanta build affordable housing?"
+team  = "Department of Data and Decision Sciences, Emory University"   # add team names here
+repo_url = ""                      # link to the GitHub repository, shown on the site
+show_delinquent_addresses = false  # true would publish addresses of delinquent lots and buildings
+docs_dir = "docs"

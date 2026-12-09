@@ -1,0 +1,1 @@
+pyobjc-framework-Vision>=10.0   # macOS only: built-in text recognition for scanned tax-sale lists

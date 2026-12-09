@@ -1,0 +1,15 @@
+# Never committed: private outputs (they list delinquent homes), big or third-party files, caches
+outputs/
+data/interim/
+data/raw/Tax_Parcels_2025.*
+data/raw/explore.json
+data/raw/fulton/*
+data/raw/dekalb/*
+data/raw/redfin/*
+!data/raw/fulton/.gitkeep
+!data/raw/dekalb/.gitkeep
+!data/raw/redfin/.gitkeep
+*.zip
+__pycache__/
+*.pyc
+.DS_Store

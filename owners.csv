@@ -1,0 +1,12 @@
+pattern,owner_type,role
+\bMARTA\b|METROPOLITAN ATLANTA RAPID,MARTA,exclude
+BOARD OF EDUCATION|ATLANTA PUBLIC SCHOOLS,Schools (APS),exclude
+LAND BANK,Land Bank,candidate
+HOUSING AUTHORITY,Atlanta Housing Authority,candidate
+DEVELOPMENT AUTHORITY|INVEST ATLANTA|URBAN REDEVELOPMENT|WESTSIDE FUTURES,Development authority / Invest Atlanta,candidate
+RECREATION AUTHORITY,Parks/Recreation authority,exclude
+BELTLINE,Atlanta BeltLine,exclude
+CITY OF ATLANTA|ATLANTA CITY OF|^ATLANTA CITY,City of Atlanta,candidate
+FULTON COUNTY,Fulton County,candidate
+DEKALB COUNTY,DeKalb County,candidate
+STATE OF GEORGIA|GEORGIA STATE|STATE OF GA,State of Georgia,exclude
