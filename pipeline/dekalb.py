@@ -33,11 +33,22 @@ def parse_lines(lines, source='', page=None):
     return rows
 
 
+def files_digest(paths):
+    """A fingerprint of the files' contents (not their dates), used to reuse parsed results."""
+    import hashlib
+    h = hashlib.sha256()
+    for p in sorted(paths, key=lambda q: q.name):
+        h.update(p.name.encode())
+        h.update(hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()
+
+
 def parse_pdfs(folder):
     """Parse every PDF in folder. The result is cached as _parsed_cache.csv until a PDF changes."""
     pdfs = sorted(Path(folder).glob('*.pdf'))
-    cache = Path(folder) / '_parsed_cache.csv'
-    if cache.exists() and pdfs and cache.stat().st_mtime > max(p.stat().st_mtime for p in pdfs):
+    cache, stamp = Path(folder) / '_parsed_cache.csv', Path(folder) / '_parsed_cache.sha'
+    digest = files_digest(pdfs) if pdfs else ''
+    if cache.exists() and stamp.exists() and stamp.read_text().strip() == digest:
         return pd.read_csv(cache, dtype={'parcel_id': str})
     import pdfplumber
     rows = []
@@ -49,6 +60,7 @@ def parse_pdfs(folder):
     d = pd.DataFrame(rows, columns=['source', 'page', 'parcel_id', 'amount_due', 'address_guess'])
     d = d.drop_duplicates(subset=['parcel_id']).reset_index(drop=True)
     d.to_csv(cache, index=False)
+    stamp.write_text(digest)
     return d
 
 

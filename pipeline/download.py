@@ -397,39 +397,94 @@ def check_in_atlanta(features, what):
         raise RuntimeError(f'{what}: the downloaded shapes are not in Atlanta (first point {pts[:1]}); not saved')
 
 
-def zoning(cfg):
-    """Zoning for each candidate parcel (and matched listing) from the City of Atlanta's zoning service."""
-    service = cfg['download'].get('atlanta_zoning_service') or ATLANTA_ZONING_SERVICE
-    layer = _zoning_layer(cfg, service)
+def _lookup_points(cfg):
+    """(key, lat, lon) for every parcel or listing that needs zoning / building checks."""
     out = Path(cfg['paths'].get('outputs', 'outputs'))
-    pts = []
-    for f, cols in ((out / 'candidates_all.csv', ['lat', 'lon']), (out / 'redfin_listings_matched.csv', ['lat', 'lon']),
-                    (out / 'delinquent_leads.csv', ['lat', 'lon'])):
-        if f.exists():
-            pts += [tuple(x) for x in pd.read_csv(f, usecols=cols).dropna().to_numpy()]
+    rows = []
+    for f in ('candidates_all.csv', 'delinquent_leads.csv', 'redfin_listings_matched.csv'):
+        if (out / f).exists():
+            d = pd.read_csv(out / f, low_memory=False, dtype={'PARCELID': str})
+            if 'lat' not in d or 'lon' not in d:
+                continue
+            d = d.dropna(subset=['lat', 'lon'])
+            keys = d['PARCELID'] if 'PARCELID' in d else pd.Series([None] * len(d), index=d.index)
+            rows += [(k if isinstance(k, str) and k else f'{a:.6f},{b:.6f}', a, b) for k, a, b in zip(keys, d['lat'], d['lon'])]
+    seen, uniq = set(), []
+    for r in rows:
+        if r[0] not in seen:
+            seen.add(r[0]); uniq.append(r)
+    return uniq
+
+
+def _write_fc(path, feats):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(path) + '.tmp')
+    tmp.write_text(json.dumps({'type': 'FeatureCollection', 'features': list(feats)}))
+    tmp.replace(path)                                   # never leave a half-written file behind
+
+
+def zoning(cfg, batch=100):
+    """Zoning for candidate parcels, delinquent leads and listings from the City of Atlanta's zoning service.
+
+    Points are sent 100 at a time. Shapes already downloaded are kept, and points that already fall inside
+    one are skipped, so an interrupted run resumes where it stopped. Progress is saved every 20 batches.
+    """
+    from .geo import PolygonIndex, load_geojson
+    service = cfg['download'].get('atlanta_zoning_service') or ATLANTA_ZONING_SERVICE
+    pts = _lookup_points(cfg)
     if not pts:
         raise RuntimeError('run `python3 run_pipeline.py` once first, so the candidate parcels are known')
+    out = Path(cfg['paths']['zoning'])
     feats = {}
-    for i, (lat, lon) in enumerate(pts, 1):
-        params = {'geometry': f'{lon},{lat}', 'geometryType': 'esriGeometryPoint', 'inSR': '4326',
+    if out.exists():
+        try:
+            old = json.loads(out.read_text()).get('features', [])
+            if old:
+                check_in_atlanta(old, 'zoning')
+                for f in old:
+                    a = f.get('properties') or {}
+                    feats[a.get('OBJECTID') or a.get('objectid') or json.dumps(f['geometry']['coordinates'][0][:3])] = f
+        except (ValueError, RuntimeError, KeyError):
+            feats = {}
+    todo = pts
+    if feats:
+        tmpf = out.with_name('_zoning_existing.geojson')
+        _write_fc(tmpf, feats.values())
+        idx = PolygonIndex(load_geojson(tmpf)).containing([p[2] for p in pts], [p[1] for p in pts])
+        tmpf.unlink()
+        todo = [p for p, k in zip(pts, idx) if k < 0]
+        print(f'  keeping {len(feats)} zoning shapes; {len(pts) - len(todo)} of {len(pts)} parcels already covered')
+    if not todo:
+        print('  nothing new to look up')
+        return
+    layer = _zoning_layer(cfg, service)
+    batches = [todo[i:i + batch] for i in range(0, len(todo), batch)]
+    failed = 0
+    for n, b in enumerate(batches, 1):
+        geom = json.dumps({'points': [[round(p[2], 7), round(p[1], 7)] for p in b], 'spatialReference': {'wkid': 4326}})
+        params = {'geometry': geom, 'geometryType': 'esriGeometryMultipoint', 'inSR': '4326',
                   'spatialRel': 'esriSpatialRelIntersects', 'outFields': '*', 'returnGeometry': 'true',
                   'outSR': '4326', 'f': 'json'}
-        js = _get(f'{layer}/query', cfg, params=params).json()
-        if 'error' in js:
-            raise RuntimeError(f'zoning service error: {js["error"]}')
-        for ft in js.get('features', []):
-            gj = _esri_to_geojson(ft)
-            if gj:
-                a = gj['properties']
-                key = a.get('OBJECTID') or a.get('objectid') or json.dumps(gj['geometry']['coordinates'][0][:3])
-                feats[key] = gj
-        if i % 50 == 0 or i == len(pts):
-            print(f'  {i}/{len(pts)} parcels looked up, {len(feats)} zoning shapes', flush=True)
+        try:
+            js = _get(f'{layer}/query', cfg, params=params).json()
+            if 'error' in js:
+                raise RuntimeError(js['error'])
+            for ft in js.get('features', []):
+                gj = _esri_to_geojson(ft)
+                if gj:
+                    a = gj['properties']
+                    feats[a.get('OBJECTID') or a.get('objectid') or json.dumps(gj['geometry']['coordinates'][0][:3])] = gj
+        except Exception as e:       # one bad batch should not stop the run; it is retried next time
+            failed += 1
+            print(f'    batch {n} skipped ({str(e)[:100]})')
+        if n % 20 == 0 or n == len(batches):
+            print(f'  {min(n * batch, len(todo))}/{len(todo)} parcels looked up, {len(feats)} zoning shapes', flush=True)
+            fl = list(feats.values())
+            if fl:
+                check_in_atlanta(fl, 'zoning')
+                _write_fc(out, fl)
         time.sleep(0.2)
-    feats = list(feats.values())
-    check_in_atlanta(feats, 'zoning')
-    Path(cfg['paths']['zoning']).write_text(json.dumps({'type': 'FeatureCollection', 'features': feats}))
-    print(f'{len(feats)} zoning shapes ->', cfg['paths']['zoning'])
+    print(f'{len(feats)} zoning shapes -> {out}' + (f' ({failed} batches to retry next run)' if failed else ''))
 
 
 def parcels(cfg):
@@ -492,22 +547,51 @@ def _targets(cfg):
     return pd.concat(frames).dropna(subset=['lat', 'lon']).drop_duplicates('PARCELID')
 
 
-def gov_buildings(cfg):
-    """Building footprints from official County/City layers, only around candidate parcels and leads.
+def _query_all(cfg, layer, params, page=1000):
+    """All features for one query, following the server's paging."""
+    out, offset, paged = [], 0, True
+    while True:
+        p = dict(params)
+        if paged:
+            p.update({'resultOffset': offset, 'resultRecordCount': page})
+        js = _get(f'{layer}/query', cfg, params=p).json()
+        if 'error' in js:
+            if paged and offset == 0:          # server without paging: ask once without it
+                paged = False
+                continue
+            raise RuntimeError(js['error'])
+        got = js.get('features', [])
+        out += got
+        if not paged or not got or not (js.get('exceededTransferLimit') or len(got) >= page):
+            return out
+        offset += len(got)
 
-    Writes the footprints to the buildings file and the list of parcels each layer actually covers to
-    buildings_coverage.json, so parcels outside every layer stay 'unknown' instead of 'empty'.
+
+def gov_buildings(cfg, cell_deg=0.006):
+    """Building footprints from official County/City layers around candidate parcels and leads.
+
+    Parcels are grouped into small areas (about 0.4 mile across) and each area is fetched once, with paging.
+    Footprints and the list of parcels each layer covers (buildings_coverage.json) are saved every 20 areas,
+    so an interrupted run resumes where it stopped. Parcels outside every layer stay 'unknown'.
     """
     t = _targets(cfg)
     out = Path(cfg['paths']['buildings'])
     cov_file = out.with_name('buildings_coverage.json')
     feats, covered = {}, {}
-    if cov_file.exists() and out.exists():          # keep earlier results; only check parcels not yet covered
+    if cov_file.exists() and out.exists():
         covered = json.loads(cov_file.read_text())
         for f in json.loads(out.read_text()).get('features', []):
             feats[json.dumps(f['geometry']['coordinates'][0][:3])] = f
         print(f'  keeping {len(covered)} parcels already checked')
-    t = t[~t['PARCELID'].isin(covered)]
+    t = t[~t['PARCELID'].isin(covered)].copy()
+
+    def save():
+        gj = list(feats.values())
+        if gj:
+            check_in_atlanta(gj, 'buildings')
+        _write_fc(out, gj)
+        cov_file.write_text(json.dumps(covered))
+
     for src in cfg['download'].get('building_sources') or GOV_BUILDING_SOURCES:
         try:
             layer, last = None, None
@@ -521,41 +605,50 @@ def gov_buildings(cfg):
             if layer is None:
                 raise RuntimeError(last)
             if src['rule'] == 'dekalb':
-                sel = t[t['PARCELID'].fillna('').str.match(DEKALB_PID)]
+                sel = t[t['PARCELID'].fillna('').str.match(DEKALB_PID) & ~t['PARCELID'].isin(covered)]
             else:
                 ext = _get(f'{layer}/query', cfg, params={'where': '1=1', 'returnExtentOnly': 'true', 'outSR': '4326',
                                                           'f': 'json'}).json().get('extent', {})
-                sel = t[t['lon'].between(ext['xmin'], ext['xmax']) & t['lat'].between(ext['ymin'], ext['ymax'])]
-            print(f'  {src["name"]}: checking {len(sel)} parcels', flush=True)
-            for i, r in enumerate(sel.itertuples(), 1):
-                rad = np.sqrt(max(r.acres, 0.05) * 43560 / np.pi) * 1.6 + 60
-                dlat, dlon = rad / 364000, rad / (364000 * np.cos(np.radians(r.lat)))
-                env = f'{r.lon - dlon},{r.lat - dlat},{r.lon + dlon},{r.lat + dlat}'
-                js = _get(f'{layer}/query', cfg, params={'geometry': env, 'geometryType': 'esriGeometryEnvelope', 'inSR': '4326',
-                                                         'spatialRel': 'esriSpatialRelIntersects', 'outFields': '*',
-                                                         'returnGeometry': 'true', 'outSR': '4326', 'f': 'json'}).json()
-                if 'error' in js:
-                    raise RuntimeError(js['error'])
-                for ft in js.get('features', []):
-                    gj = _esri_to_geojson(ft)
-                    if gj:
-                        key = json.dumps(gj['geometry']['coordinates'][0][:3])
-                        feats[key] = gj
-                covered.setdefault(r.PARCELID, src['name'])
-                if i % 100 == 0 or i == len(sel):
-                    print(f'    {i}/{len(sel)} parcels, {len(feats)} buildings so far', flush=True)
+                sel = t[t['lon'].between(ext['xmin'], ext['xmax']) & t['lat'].between(ext['ymin'], ext['ymax'])
+                        & ~t['PARCELID'].isin(covered)]
+            if sel.empty:
+                print(f'  {src["name"]}: nothing new to check')
+                continue
+            rad = np.sqrt(np.clip(sel['acres'].to_numpy(), 0.05, None) * 43560 / np.pi) * 1.6 + 60
+            dlat = rad / 364000
+            dlon = rad / (364000 * np.cos(np.radians(sel['lat'].to_numpy())))
+            sel = sel.assign(x0=sel['lon'] - dlon, x1=sel['lon'] + dlon, y0=sel['lat'] - dlat, y1=sel['lat'] + dlat,
+                             cell=list(zip(np.floor(sel['lat'] / cell_deg).astype(int), np.floor(sel['lon'] / cell_deg).astype(int))))
+            cells = list(sel.groupby('cell'))
+            print(f'  {src["name"]}: checking {len(sel)} parcels in {len(cells)} areas', flush=True)
+            failed = 0
+            for n, (_, g) in enumerate(cells, 1):
+                env = f'{g.x0.min()},{g.y0.min()},{g.x1.max()},{g.y1.max()}'
+                try:
+                    got = _query_all(cfg, layer, {'geometry': env, 'geometryType': 'esriGeometryEnvelope', 'inSR': '4326',
+                                                  'spatialRel': 'esriSpatialRelIntersects', 'outFields': 'OBJECTID',
+                                                  'returnGeometry': 'true', 'outSR': '4326', 'f': 'json'})
+                    for ft in got:
+                        gj = _esri_to_geojson(ft)
+                        if gj:
+                            feats[json.dumps(gj['geometry']['coordinates'][0][:3])] = gj
+                    for pid in g['PARCELID']:
+                        covered.setdefault(pid, src['name'])
+                except Exception as e:          # this area is retried next run
+                    failed += 1
+                    print(f'    area {n} skipped ({str(e)[:100]})')
+                if n % 20 == 0 or n == len(cells):
+                    print(f'    {n}/{len(cells)} areas, {len(feats)} buildings so far', flush=True)
+                    save()
                 time.sleep(0.15)
+            if failed:
+                print(f'  {failed} areas to retry next run')
         except Exception as e:
             print(f'  {src["name"]} failed: {e}')
     if not covered:
         raise RuntimeError('no building layer could be read')
-    gj = list(feats.values())
-    if gj:
-        check_in_atlanta(gj, 'buildings')
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({'type': 'FeatureCollection', 'features': gj}))
-    cov_file.write_text(json.dumps(covered))
-    print(f'{len(gj)} buildings around {len(covered)} parcels ->', out)
+    save()
+    print(f'{len(feats)} buildings around {len(covered)} parcels -> {out}')
 
 
 FULTON_TAX_SALES_PAGE = 'https://fultoncountyga.gov/inside-fulton-county/fulton-county-departments/sheriff/tax-sales'

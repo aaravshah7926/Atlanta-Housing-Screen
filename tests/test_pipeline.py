@@ -674,6 +674,94 @@ def test_site_privacy_and_change_tracking():
     site.qr('https://example.github.io/site', tmp / 'docs')
     assert (tmp / 'docs' / 'qr.svg').stat().st_size > 1000
 
+
+def test_zoning_batches_and_resume():
+    tmp = Path(tempfile.mkdtemp())
+    (tmp / 'out').mkdir()
+    n = 250
+    lats = [33.70 + 0.0004 * i for i in range(n)]
+    pd.DataFrame({'PARCELID': [f'P{i}' for i in range(n)], 'lat': lats, 'lon': [-84.40] * n}).to_csv(
+        tmp / 'out' / 'candidates_all.csv', index=False)
+    cfg = {'download': {'user_agent': 't'}, 'paths': {'outputs': str(tmp / 'out'), 'zoning': str(tmp / 'z.geojson')}}
+    calls = []
+
+    def fake(url, cfg_, **kw):
+        if url.endswith('MapServer?f=json'):
+            return _Resp(200, {'layers': [{'id': 0, 'name': 'Zoning'}]})
+        if url.endswith('?f=json'):
+            return _Resp(200, {'geometryType': 'esriGeometryPolygon'})
+        pts = json.loads(kw['params']['geometry'])['points']
+        calls.append(len(pts))
+        feats = [{'attributes': {'OBJECTID': int(round((y - 33.70) / 0.0004)), 'ZONING_CLASSIFICATION': 'R-4'},
+                  'geometry': {'rings': [[[x - 1e-4, y - 1e-4], [x + 1e-4, y - 1e-4], [x + 1e-4, y + 1e-4],
+                                          [x - 1e-4, y + 1e-4], [x - 1e-4, y - 1e-4]]]}} for x, y in pts]
+        return _Resp(200, {'features': feats})
+
+    old_get, old_sleep = download._get, download.time.sleep
+    download._get, download.time.sleep = fake, lambda s: None
+    try:
+        download.zoning(cfg)
+        assert calls == [100, 100, 50], calls                   # 250 parcels in 3 requests, not 250
+        calls.clear()
+        download.zoning(cfg)
+        assert calls == [], calls                                # rerun: everything already covered
+    finally:
+        download._get, download.time.sleep = old_get, old_sleep
+    assert len(json.loads(Path(cfg['paths']['zoning']).read_text())['features']) == n
+
+
+def test_buildings_by_area_with_failures_and_resume():
+    tmp = Path(tempfile.mkdtemp())
+    (tmp / 'out').mkdir()
+    ids = ['15 203 03 101', '15 203 03 102', '15 203 03 103']
+    pd.DataFrame({'PARCELID': ids, 'lat': [33.7501, 33.7503, 33.7700], 'lon': [-84.3301, -84.3303, -84.3100],
+                  'acres': [0.3, 0.3, 0.3]}).to_csv(tmp / 'out' / 'candidates_all.csv', index=False)
+    cfg = {'download': {'user_agent': 't', 'building_sources': [{'name': 'DK', 'rule': 'dekalb', 'urls': ['https://dk.example/FeatureServer']}]},
+           'paths': {'outputs': str(tmp / 'out'), 'buildings': str(tmp / 'b.geojson')}}
+    ring = [[-84.33, 33.75], [-84.3299, 33.75], [-84.3299, 33.7501], [-84.33, 33.75]]
+    state = {'fail_far': True, 'queries': 0}
+
+    def fake(url, cfg_, **kw):
+        if url.endswith('FeatureServer?f=json'):
+            return _Resp(200, {'layers': [{'id': 0}]})
+        if url.endswith('/0?f=json'):
+            return _Resp(200, {'geometryType': 'esriGeometryPolygon'})
+        state['queries'] += 1
+        x0 = float(kw['params']['geometry'].split(',')[0])
+        if x0 > -84.32 and state['fail_far']:
+            raise RuntimeError('server hiccup')
+        return _Resp(200, {'features': [{'attributes': {}, 'geometry': {'rings': [ring]}}]})
+
+    old_get, old_sleep = download._get, download.time.sleep
+    download._get, download.time.sleep = fake, lambda s: None
+    try:
+        download.gov_buildings(cfg)
+        cov = json.loads((tmp / 'buildings_coverage.json').read_text())
+        assert state['queries'] == 2                                 # two areas, not three parcels
+        assert set(cov) == set(ids[:2])                              # the failed area is not marked as checked
+        state.update(fail_far=False, queries=0)
+        download.gov_buildings(cfg)
+        assert state['queries'] == 1                                 # rerun only fetches the missing area
+        assert set(json.loads((tmp / 'buildings_coverage.json').read_text())) == set(ids)
+    finally:
+        download._get, download.time.sleep = old_get, old_sleep
+
+
+def test_parsed_list_cache_uses_contents_not_dates():
+    import os, time as _t
+    from reportlab.pdfgen import canvas
+    tmp = Path(tempfile.mkdtemp())
+    cv = canvas.Canvas(str(tmp / 'list.pdf')); cv.drawString(40, 800, '15 151 04 017  DOE  2051 CANDLER RD  $1.00'); cv.save()
+    first = dekalb.parse_pdfs(tmp)
+    assert (tmp / '_parsed_cache.sha').exists()
+    later = _t.time() + 100
+    os.utime(tmp / 'list.pdf', (later, later))                    # re-downloaded file: newer date, same contents
+    (tmp / '_parsed_cache.csv').write_text('source,page,parcel_id,amount_due,address_guess\nX,1,CACHED,1,\n')
+    assert dekalb.parse_pdfs(tmp)['parcel_id'].tolist() == ['CACHED']    # cache reused
+    cv = canvas.Canvas(str(tmp / 'list.pdf')); cv.drawString(40, 800, '15 151 04 018  DOE  9 MAIN ST  $2.00'); cv.save()
+    assert dekalb.parse_pdfs(tmp)['parcel_id'].tolist() == ['15 151 04 018']    # new contents: parsed again
+    assert first['parcel_id'].tolist() == ['15 151 04 017']
+
 # ------------------------------------------------------------------ integration test
 def test_integration_with_synthetic_layers():
     real = pd.read_csv(ROOT / 'outputs' / 'candidates_all.csv', dtype={'PARCELID': str})

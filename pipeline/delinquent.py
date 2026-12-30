@@ -112,8 +112,9 @@ def parse_fulton_pdfs(folder, ocr=ocr_page_mac):
     """Parse Fulton tax-sale lists: text PDFs directly, scanned PDFs with OCR, and any .txt files."""
     folder = Path(folder)
     files = sorted(folder.glob('*.pdf')) + sorted(folder.glob('*.txt'))
-    cache = folder / '_parsed_cache.csv'
-    if cache.exists() and files and cache.stat().st_mtime > max(p.stat().st_mtime for p in files):
+    cache, stamp = folder / '_parsed_cache.csv', folder / '_parsed_cache.sha'
+    digest = dekalb.files_digest(files) if files else ''
+    if cache.exists() and stamp.exists() and stamp.read_text().strip() == digest:
         return pd.read_csv(cache, dtype={'parcel_id': str})
     import pdfplumber
     rows, warned = [], False
@@ -140,6 +141,7 @@ def parse_fulton_pdfs(folder, ocr=ocr_page_mac):
     d = d.drop_duplicates(subset=['parcel_id']).reset_index(drop=True)
     if files and not warned:
         d.to_csv(cache, index=False)
+        stamp.write_text(digest)
     return d
 
 

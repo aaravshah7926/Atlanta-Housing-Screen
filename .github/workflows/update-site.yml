@@ -1,14 +1,15 @@
 name: Update website
 
 # Checks every morning for new county lists; rebuilds and republishes the site only when they change.
-# "Run workflow" on the Actions tab forces a full rebuild.
+# "Run workflow" on the Actions tab forces a full rebuild. Lookup progress is saved even if a run is
+# cut short, so the next run continues where it stopped.
 on:
   schedule:
     - cron: "0 11 * * *"        # 11:00 UTC = 6-7 a.m. in Atlanta
   workflow_dispatch: {}
 
 permissions:
-  contents: write                # lets the robot save the rebuilt site back to the repository
+  contents: write
 
 concurrency:
   group: update-site
@@ -17,11 +18,11 @@ concurrency:
 jobs:
   update:
     runs-on: macos-latest        # macOS has built-in text recognition for the scanned Fulton lists
-    timeout-minutes: 90
+    timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -32,17 +33,30 @@ jobs:
         id: lists
         run: python -m pipeline.download lists
 
+      - name: Reuse parsed county lists
+        if: steps.lists.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/raw/dekalb/_parsed_cache.csv
+            data/raw/dekalb/_parsed_cache.sha
+            data/raw/fulton/_parsed_cache.csv
+            data/raw/fulton/_parsed_cache.sha
+          key: parsed-${{ hashFiles('data/state/lists.json') }}
+
       - name: Get parcel file and SiteLine grid
         if: steps.lists.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download parcels --pattern "Tax_Parcels_2025.zip" --dir data/raw --clobber
+          gh release download --pattern "Tax_Parcels_2025.zip" --dir data/raw --clobber
           unzip -o -q data/raw/Tax_Parcels_2025.zip -d data/raw
           python -m pipeline.download siteline
 
       - name: Rebuild results
+        id: rebuild
         if: steps.lists.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        timeout-minutes: 240
         run: |
           python run_pipeline.py
           python -m pipeline.download zoning buildings
@@ -50,10 +64,21 @@ jobs:
           python -m pipeline.site
 
       - name: Save and publish
-        if: steps.lists.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        if: steps.rebuild.outcome == 'success'
         run: |
           git config user.name "site-updater"
           git config user.email "site-updater@users.noreply.github.com"
           git add docs data/state data/raw/layers
           git diff --cached --quiet || git commit -m "Update site $(date -u +%Y-%m-%d)"
+          git pull --rebase --autostash
+          git push
+
+      - name: Save lookup progress (run did not finish)
+        if: always() && (steps.rebuild.outcome == 'failure' || steps.rebuild.outcome == 'cancelled')
+        run: |
+          git config user.name "site-updater"
+          git config user.email "site-updater@users.noreply.github.com"
+          git add data/raw/layers
+          git diff --cached --quiet || git commit -m "Save lookup progress $(date -u +%Y-%m-%d)"
+          git pull --rebase --autostash
           git push
