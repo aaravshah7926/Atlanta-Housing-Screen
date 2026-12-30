@@ -2,6 +2,7 @@
 
     python -m pipeline.site                 # build docs/ from outputs/
     python -m pipeline.site --qr URL        # also write a QR code for URL (docs/qr.svg and docs/qr.pdf)
+    python -m pipeline.site --page-only     # re-render docs/index.html from docs/data/site.json (no data changes)
 
 What is published: recommended public sites (with addresses), vacant tax-delinquent lots and
 rental/large buildings to preserve (locations and neighborhood, no addresses unless
@@ -127,9 +128,28 @@ def qr(url, docs):
     renderPDF.drawToFile(dr, str(Path(docs) / 'qr.pdf'))
 
 
+def render(data, sc):
+    html = TEMPLATE.replace('__DATA__', json.dumps(data)).replace('__TITLE__', sc['title'])
+    html = html.replace('__TEAM__', sc['team'] or 'Department of Data and Decision Sciences, Emory University')
+    return html.replace('__REPO__', sc['repo_url'] or '#how')
+
+
+def _site_cfg(cfg):
+    return {'title': 'Where can Atlanta build affordable housing?', 'team': '', 'repo_url': '',
+            'show_delinquent_addresses': False, **cfg.get('site', {})}
+
+
+def page_only(cfg):
+    """Re-render the page from the data already published, e.g. after a design fix."""
+    sc = _site_cfg(cfg)
+    docs = Path(sc.get('docs_dir', 'docs'))
+    data = json.loads((docs / 'data' / 'site.json').read_text())
+    (docs / 'index.html').write_text(render(data, sc), encoding='utf-8')
+    print(f'Re-rendered {docs / "index.html"} (data from {data["updated"]})')
+
+
 def build(cfg, today=None):
-    sc = {'title': 'Where can Atlanta build affordable housing?', 'team': '', 'repo_url': '',
-          'show_delinquent_addresses': False, **cfg.get('site', {})}
+    sc = _site_cfg(cfg)
     docs = Path(sc.get('docs_dir', 'docs'))
     docs.mkdir(parents=True, exist_ok=True)
     today = today or date.today().isoformat()
@@ -141,10 +161,7 @@ def build(cfg, today=None):
             'show_addresses': bool(sc['show_delinquent_addresses'])}
     (docs / 'data').mkdir(exist_ok=True)
     (docs / 'data' / 'site.json').write_text(json.dumps(data))
-    html = TEMPLATE.replace('__DATA__', json.dumps(data)).replace('__TITLE__', sc['title'])
-    html = html.replace('__TEAM__', sc['team'] or 'Department of Data and Decision Sciences, Emory University')
-    html = html.replace('__REPO__', sc['repo_url'] or '#how')
-    (docs / 'index.html').write_text(html, encoding='utf-8')
+    (docs / 'index.html').write_text(render(data, sc), encoding='utf-8')
     (docs / '.nojekyll').write_text('')
     n_new = sum(i['new'] for i in public + vacant + preserve)
     print(f'Website -> {docs / "index.html"}: {stats["public"]} public sites, {stats["vacant"]} vacant lots, '
@@ -205,6 +222,7 @@ section p{margin:0 0 12px}
 .figs span{color:var(--muted);font-size:15px}
 footer{max-width:1440px;margin:0 auto;padding:24px clamp(16px,4vw,48px) 40px;color:var(--muted);font-size:14px;border-top:1px solid var(--rule)}
 .leaflet-popup-content{font-family:'Public Sans',system-ui,sans-serif;font-size:14px;line-height:1.45}
+@media (prefers-color-scheme:dark){.streets-tiles{filter:invert(1) hue-rotate(180deg) brightness(.85) contrast(.9)}}
 @media (max-width:900px){.stage{grid-template-columns:1fr}aside{border-left:0;border-top:1px solid var(--rule);max-height:none}
   #map{height:60vh}.figs{grid-template-columns:1fr}}
 @media (prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
@@ -278,8 +296,19 @@ document.getElementById('findings-text').innerHTML = `
 // ---------------- map
 const dark = matchMedia('(prefers-color-scheme: dark)').matches;
 const map = L.map('map', {scrollWheelZoom: false}).setView([33.755, -84.41], 12);
-L.tileLayer(`https://{s}.basemaps.cartocdn.com/${dark ? 'dark_all' : 'light_all'}/{z}/{x}/{y}{r}.png`,
-  {maxZoom: 20, subdomains: 'abcd', attribution: '&copy; OpenStreetMap contributors &copy; CARTO'}).addTo(map);
+// Background maps that need no account key. OpenStreetMap's servers refuse pages opened from a local
+// file, so a local preview starts on the USGS map instead.
+const usgs = 'https://basemap.nationalmap.gov/arcgis/rest/services/';
+const bases = {
+  'Streets': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    {maxZoom: 19, className: 'streets-tiles', attribution: '&copy; OpenStreetMap contributors'}),
+  'Topographic': L.tileLayer(usgs + 'USGSTopo/MapServer/tile/{z}/{y}/{x}',
+    {maxZoom: 19, maxNativeZoom: 16, attribution: 'USGS The National Map'}),
+  'Satellite': L.tileLayer(usgs + 'USGSImageryOnly/MapServer/tile/{z}/{y}/{x}',
+    {maxZoom: 19, maxNativeZoom: 16, attribution: 'USGS The National Map'}),
+};
+(location.protocol === 'file:' ? bases['Topographic'] : bases['Streets']).addTo(map);
+L.control.layers(bases, null, {position: 'topright', collapsed: true}).addTo(map);
 const layers = {
   ready:   {label: 'Public site, zoned for apartments', color: css('--green'), items: D.public.filter(p => p.ready)},
   rezone:  {label: 'Public site, needs rezoning', color: css('--amber'), items: D.public.filter(p => !p.ready)},
@@ -346,9 +375,13 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--config', default='config.toml')
     ap.add_argument('--qr', help='write docs/qr.svg and docs/qr.pdf pointing at this URL')
+    ap.add_argument('--page-only', action='store_true', help='re-render the page from published data only')
     a = ap.parse_args()
     with open(a.config, 'rb') as fh:
         cfg = tomllib.load(fh)
+    if a.page_only:
+        page_only(cfg)
+        raise SystemExit
     build(cfg)
     if a.qr:
         qr(a.qr, cfg.get('site', {}).get('docs_dir', 'docs'))

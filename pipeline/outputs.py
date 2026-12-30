@@ -243,12 +243,19 @@ MAP_HTML = """<!doctype html>
 <script>
 const DATA = __DATA__;
 const map = L.map('map').setView([33.765, -84.40], 12);
-// Basemaps that allow use from a local file (OpenStreetMap's own tile servers do not).
-const streets = L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {maxZoom: 20,
-  subdomains: 'abcd', attribution: '&copy; OpenStreetMap contributors &copy; CARTO'});
-const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-  {maxZoom: 19, attribution: 'Imagery &copy; Esri, Maxar, Earthstar Geographics and the GIS User Community'});
-streets.addTo(map);
+// Background maps that need no account key. OpenStreetMap's servers refuse pages opened from a local
+// file, so a local preview starts on the USGS map instead.
+const usgs = 'https://basemap.nationalmap.gov/arcgis/rest/services/';
+const bases = {
+  'Streets': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    {maxZoom: 19, className: 'streets-tiles', attribution: '&copy; OpenStreetMap contributors'}),
+  'Topographic': L.tileLayer(usgs + 'USGSTopo/MapServer/tile/{z}/{y}/{x}',
+    {maxZoom: 19, maxNativeZoom: 16, attribution: 'USGS The National Map'}),
+  'Satellite': L.tileLayer(usgs + 'USGSImageryOnly/MapServer/tile/{z}/{y}/{x}',
+    {maxZoom: 19, maxNativeZoom: 16, attribution: 'USGS The National Map'}),
+};
+(location.protocol === 'file:' ? bases['Topographic'] : bases['Streets']).addTo(map);
+
 const colors = {'Pass (confirmed)':'#1f7a4d','Keep':'#1f7a4d','Review':'#d99a1e','Drop':'#b8463b','listing':'#2f6fb5'};
 const groups = {Recommended: L.layerGroup(), Review: L.layerGroup(), Drop: L.layerGroup(), 'Redfin land listings': L.layerGroup()};
 function esc(s){return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
@@ -286,7 +293,7 @@ for (const d of DATA.preserve) {
 if (!DATA.preserve.length) { delete groups['Delinquent buildings to preserve']; } else { groups['Delinquent buildings to preserve'].addTo(map); }
 groups.Recommended.addTo(map); groups.Review.addTo(map);
 if (DATA.listings.length) { groups['Redfin land listings'].addTo(map); } else { delete groups['Redfin land listings']; }
-L.control.layers({'Streets': streets, 'Satellite': satellite}, groups, {collapsed: false, position: 'topright'}).addTo(map);
+L.control.layers(bases, groups, {collapsed: false, position: 'topright'}).addTo(map);
 </script></body></html>
 """
 
